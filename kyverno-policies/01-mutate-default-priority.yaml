@@ -1,0 +1,56 @@
+---
+# GPUaaS Policy: Mutate Default Priority
+#
+# Closes the core ownership gap — automatically injects namespace-level
+# priority onto jobs that don't specify one. This ensures that all jobs
+# in a borrower namespace default to the correct (lower) priority without
+# relying on users to set it manually.
+#
+# Trigger: Job created in namespace with label gpuaas.redhat.com/managed=true
+# Condition: Job does NOT already have kueue.x-k8s.io/priority-class label
+# Action: Set kueue.x-k8s.io/priority-class to the namespace's default-priority
+#
+# Requires namespace label:
+#   gpuaas.redhat.com/default-priority: "demo-p2"  (or any WorkloadPriorityClass name)
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: gpuaas-mutate-default-priority
+  annotations:
+    policies.kyverno.io/title: GPUaaS - Inject Default Priority
+    policies.kyverno.io/category: GPUaaS Scheduling
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/subject: Job
+    policies.kyverno.io/description: >-
+      Automatically sets the Kueue WorkloadPriorityClass on Jobs that don't
+      specify one, using the namespace's default priority label. This enforces
+      namespace-level priority without requiring users to set it on every job.
+spec:
+  background: false
+  rules:
+    - name: inject-default-priority
+      match:
+        any:
+          - resources:
+              kinds:
+                - Job
+              namespaceSelector:
+                matchLabels:
+                  gpuaas.redhat.com/managed: "true"
+      preconditions:
+        all:
+          # Only mutate if the job does NOT already have a priority-class label
+          - key: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" || '' }}"
+            operator: Equals
+            value: ""
+      context:
+        - name: defaultPriority
+          apiCall:
+            urlPath: "/api/v1/namespaces/{{request.namespace}}"
+            jmesPath: "metadata.labels.\"gpuaas.redhat.com/default-priority\""
+      mutate:
+        patchStrategicMerge:
+          metadata:
+            labels:
+              kueue.x-k8s.io/priority-class: "{{ defaultPriority }}"

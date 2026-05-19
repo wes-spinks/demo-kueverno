@@ -1,0 +1,65 @@
+---
+# GPUaaS Policy: Validate Priority Ceiling
+#
+# Prevents priority escalation by ensuring a job's WorkloadPriorityClass
+# is in the namespace's allowlist. Works with policy 01 — if policy 01
+# injected the default priority, this policy validates it (the default
+# should always be in the allowlist). If a user explicitly set a priority,
+# this policy checks that it's permitted.
+#
+# Trigger: Job created in namespace with label gpuaas.redhat.com/managed=true
+# Condition: Job has kueue.x-k8s.io/priority-class label (set by user or policy 01)
+# Action: Deny if priority class is not in namespace's allowed-priorities list
+#
+# Requires namespace annotation (not label — labels can't contain commas):
+#   gpuaas.redhat.com/allowed-priorities: "demo-p2,demo-p3"
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: gpuaas-validate-priority-ceiling
+  annotations:
+    policies.kyverno.io/title: GPUaaS - Enforce Priority Ceiling
+    policies.kyverno.io/category: GPUaaS Scheduling
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/subject: Job
+    policies.kyverno.io/description: >-
+      Denies Jobs whose Kueue WorkloadPriorityClass is not in the namespace's
+      allowed priorities list. Prevents users from escalating priority beyond
+      what their namespace permits.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: check-priority-allowed
+      match:
+        any:
+          - resources:
+              kinds:
+                - Job
+              namespaceSelector:
+                matchLabels:
+                  gpuaas.redhat.com/managed: "true"
+      preconditions:
+        all:
+          # Only validate if the job HAS a priority-class label
+          - key: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" || '' }}"
+            operator: NotEquals
+            value: ""
+      context:
+        - name: allowedPriorities
+          apiCall:
+            urlPath: "/api/v1/namespaces/{{request.namespace}}"
+            jmesPath: "metadata.annotations.\"gpuaas.redhat.com/allowed-priorities\""
+      validate:
+        message: >-
+          Priority class "{{ request.object.metadata.labels."kueue.x-k8s.io/priority-class" }}"
+          is not allowed in namespace "{{ request.namespace }}".
+          Allowed priorities: {{ allowedPriorities }}.
+          Contact your team admin to request a priority tier change.
+        deny:
+          conditions:
+            all:
+              - key: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" }}"
+                operator: AnyNotIn
+                value: "{{ allowedPriorities | split(@, ',') }}"

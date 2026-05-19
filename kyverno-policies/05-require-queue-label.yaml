@@ -1,0 +1,61 @@
+---
+# GPUaaS Policy: Require Queue Label
+#
+# Ensures all GPU Jobs in managed namespaces have the required Kueue
+# queue-name label. Without this label, Kueue ignores the job entirely
+# and it bypasses quota/admission control.
+#
+# The priority-class label is NOT required here because policy 01
+# (mutate-default-priority) injects it automatically when missing.
+# But queue-name must be explicitly set by the user since it determines
+# which LocalQueue (and therefore which ClusterQueue) the job enters.
+#
+# Trigger: Job created in namespace with label gpuaas.redhat.com/managed=true
+# Condition: Job requests nvidia.com/gpu resources (GPU job)
+# Action: Deny if kueue.x-k8s.io/queue-name label is missing
+#
+# No namespace label required — applies to all managed namespaces.
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: gpuaas-require-queue-label
+  annotations:
+    policies.kyverno.io/title: GPUaaS - Require Kueue Queue Label
+    policies.kyverno.io/category: GPUaaS Scheduling
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/subject: Job
+    policies.kyverno.io/description: >-
+      Denies GPU Jobs that are missing the kueue.x-k8s.io/queue-name label.
+      Without this label, Kueue does not manage the job and it bypasses
+      all quota and admission controls.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: require-queue-name-label
+      match:
+        any:
+          - resources:
+              kinds:
+                - Job
+              namespaceSelector:
+                matchLabels:
+                  gpuaas.redhat.com/managed: "true"
+      preconditions:
+        all:
+          # Only validate GPU jobs (jobs that request nvidia.com/gpu)
+          - key: "{{ request.object.spec.template.spec.containers[0].resources.requests.\"nvidia.com/gpu\" || '' }}"
+            operator: NotEquals
+            value: ""
+      validate:
+        message: >-
+          GPU Jobs in managed namespaces must include the label
+          "kueue.x-k8s.io/queue-name" to be managed by Kueue.
+          Without this label, the job bypasses quota and admission controls.
+          Add the label with the name of your namespace's LocalQueue,
+          e.g.: kueue.x-k8s.io/queue-name: "ns1-queue"
+        pattern:
+          metadata:
+            labels:
+              kueue.x-k8s.io/queue-name: "?*"

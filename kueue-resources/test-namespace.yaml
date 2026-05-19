@@ -1,0 +1,33 @@
+---
+# Test namespace with GPUaaS labels/annotations for Kyverno policy validation.
+#
+# This namespace simulates a "borrower" team that:
+#   - Defaults to P3 priority (low)
+#   - Can use P2 or P3 but NOT P1
+#   - Can only target T4 GPUs
+#   - Max 1 GPU per job
+#
+# Usage:
+#   kubectl apply -f kueue-resources/test-namespace.yaml
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kyverno-test
+  labels:
+    kueue.openshift.io/managed: "true"
+    gpuaas.redhat.com/managed: "true"
+    gpuaas.redhat.com/tier: "borrower"
+    gpuaas.redhat.com/default-priority: "demo-p3"
+    gpuaas.redhat.com/max-gpus-per-job: "1"
+  annotations:
+    gpuaas.redhat.com/allowed-priorities: "demo-p2,demo-p3"
+    gpuaas.redhat.com/allowed-gpu-types: "Tesla-T4"
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: test-queue
+  namespace: kyverno-test
+spec:
+  clusterQueue: demo-cq

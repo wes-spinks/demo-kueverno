@@ -1,0 +1,154 @@
+---
+# Test jobs for validating each Kyverno policy.
+#
+# Apply one at a time to verify policy behavior. Expected results:
+#
+#   test-01-mutation:     ALLOWED  (priority auto-injected as demo-p3)
+#   test-02-escalation:   DENIED   (demo-p1 not in allowed-priorities)
+#   test-03-allowed:      ALLOWED  (demo-p2 is in allowed-priorities)
+#   test-04-wrong-gpu:    DENIED   (H100 not in allowed-gpu-types)
+#   test-05-too-many:     DENIED   (2 GPUs exceeds max-gpus-per-job of 1)
+#   test-06-no-queue:     DENIED   (missing kueue.x-k8s.io/queue-name label)
+#
+# Usage:
+#   kubectl apply -f kueue-resources/test-jobs.yaml          # runs all (3 denied, 2 created)
+#   kubectl apply -f - <<< '...'                             # apply one at a time (see below)
+#   kubectl delete jobs --all -n kyverno-test                # cleanup
+
+# --- Test 01: Priority mutation (should SUCCEED, demo-p3 injected) ---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-01-mutation
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/queue-name: test-queue
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: gpu
+          image: busybox
+          command: ["sleep", "30"]
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+---
+# --- Test 02: Priority escalation (should be DENIED) ---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-02-escalation
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/queue-name: test-queue
+    kueue.x-k8s.io/priority-class: demo-p1
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: gpu
+          image: busybox
+          command: ["sleep", "30"]
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+---
+# --- Test 03: Allowed priority (should SUCCEED) ---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-03-allowed
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/queue-name: test-queue
+    kueue.x-k8s.io/priority-class: demo-p2
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: gpu
+          image: busybox
+          command: ["sleep", "30"]
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+---
+# --- Test 04: Wrong GPU type (should be DENIED) ---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-04-wrong-gpu
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/queue-name: test-queue
+    kueue.x-k8s.io/priority-class: demo-p3
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        nvidia.com/gpu.product: "NVIDIA-H100-80GB-HBM3"
+      containers:
+        - name: gpu
+          image: busybox
+          command: ["sleep", "30"]
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+---
+# --- Test 05: Too many GPUs (should be DENIED) ---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-05-too-many
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/queue-name: test-queue
+    kueue.x-k8s.io/priority-class: demo-p3
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: gpu
+          image: busybox
+          command: ["sleep", "30"]
+          resources:
+            requests:
+              nvidia.com/gpu: "2"
+            limits:
+              nvidia.com/gpu: "2"
+---
+# --- Test 06: Missing queue label (should be DENIED) ---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-06-no-queue
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/priority-class: demo-p3
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: gpu
+          image: busybox
+          command: ["sleep", "30"]
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"

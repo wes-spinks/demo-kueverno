@@ -1,0 +1,67 @@
+---
+# GPUaaS Policy: Validate GPU Type
+#
+# Restricts which GPU hardware types a namespace can schedule on. If a team
+# has only been allocated T4 and A100 quota, this prevents them from
+# targeting H100 nodes via nodeSelector.
+#
+# Trigger: Job created in namespace with label gpuaas.redhat.com/managed=true
+# Condition: Job's pod template has nodeSelector with nvidia.com/gpu.product
+# Action: Deny if GPU product is not in namespace's allowed-gpu-types list
+#
+# Requires namespace annotation (not label — labels can't contain commas):
+#   gpuaas.redhat.com/allowed-gpu-types: "Tesla-T4,NVIDIA-A100-SXM4-40GB"
+#
+# Note: Jobs WITHOUT a nodeSelector for nvidia.com/gpu.product are allowed
+# through — Kueue's flavor matching will handle placement. This policy only
+# blocks explicit targeting of disallowed GPU types.
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: gpuaas-validate-gpu-type
+  annotations:
+    policies.kyverno.io/title: GPUaaS - Restrict GPU Types
+    policies.kyverno.io/category: GPUaaS Scheduling
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/subject: Job
+    policies.kyverno.io/description: >-
+      Denies Jobs that target GPU types not allocated to the namespace.
+      Checks the pod template's nodeSelector for nvidia.com/gpu.product
+      against the namespace's allowed GPU types list.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: check-gpu-type-allowed
+      match:
+        any:
+          - resources:
+              kinds:
+                - Job
+              namespaceSelector:
+                matchLabels:
+                  gpuaas.redhat.com/managed: "true"
+      preconditions:
+        all:
+          # Only validate if the job specifies a GPU product nodeSelector
+          - key: "{{ request.object.spec.template.spec.nodeSelector.\"nvidia.com/gpu.product\" || '' }}"
+            operator: NotEquals
+            value: ""
+      context:
+        - name: allowedGpuTypes
+          apiCall:
+            urlPath: "/api/v1/namespaces/{{request.namespace}}"
+            jmesPath: "metadata.annotations.\"gpuaas.redhat.com/allowed-gpu-types\""
+      validate:
+        message: >-
+          GPU type "{{ request.object.spec.template.spec.nodeSelector."nvidia.com/gpu.product" }}"
+          is not allowed in namespace "{{ request.namespace }}".
+          Allowed GPU types: {{ allowedGpuTypes }}.
+          Contact your team admin to request access to additional GPU types.
+        deny:
+          conditions:
+            all:
+              - key: "{{ request.object.spec.template.spec.nodeSelector.\"nvidia.com/gpu.product\" }}"
+                operator: AnyNotIn
+                value: "{{ allowedGpuTypes | split(@, ',') }}"

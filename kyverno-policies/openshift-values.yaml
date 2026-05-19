@@ -1,0 +1,39 @@
+# Kyverno Helm values for OpenShift 4.x
+#
+# OpenShift's SCC (Security Context Constraints) requires pods to run
+# with UIDs from the namespace's assigned range. Kyverno defaults to
+# runAsUser: 65534 which conflicts with this. These overrides remove
+# the hardcoded UID so OpenShift assigns one from the allowed range.
+#
+# Usage:
+#   helm install kyverno kyverno/kyverno -n kyverno --create-namespace \
+#     -f demo/kyverno-policies/openshift-values.yaml --wait --timeout 5m
+
+admissionController:
+  replicas: 1
+  container:
+    securityContext:
+      runAsUser: ~
+      runAsGroup: ~
+  initContainer:
+    securityContext:
+      runAsUser: ~
+      runAsGroup: ~
+
+backgroundController:
+  replicas: 1
+  securityContext:
+    runAsUser: ~
+    runAsGroup: ~
+
+cleanupController:
+  replicas: 1
+  securityContext:
+    runAsUser: ~
+    runAsGroup: ~
+
+reportsController:
+  replicas: 1
+  securityContext:
+    runAsUser: ~
+    runAsGroup: ~

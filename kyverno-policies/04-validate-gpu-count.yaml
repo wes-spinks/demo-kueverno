@@ -1,0 +1,69 @@
+---
+# GPUaaS Policy: Validate GPU Count Per Job
+#
+# Prevents a single job from requesting more GPUs than the namespace allows.
+# This is a per-job limit, not a total namespace limit (Kueue's borrowingLimit
+# handles the total). The purpose is to prevent a single large job from
+# consuming the team's entire allocation.
+#
+# Trigger: Job created in namespace with label gpuaas.redhat.com/managed=true
+# Condition: Job's container requests nvidia.com/gpu resources
+# Action: Deny if GPU request exceeds namespace's max-gpus-per-job
+#
+# Requires namespace label:
+#   gpuaas.redhat.com/max-gpus-per-job: "4"
+#
+# Note: This checks the first container's GPU request. For multi-container
+# pods requesting GPUs in multiple containers, extend this policy with
+# a foreach rule over all containers.
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: gpuaas-validate-gpu-count
+  annotations:
+    policies.kyverno.io/title: GPUaaS - Limit GPUs Per Job
+    policies.kyverno.io/category: GPUaaS Scheduling
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/subject: Job
+    policies.kyverno.io/description: >-
+      Denies Jobs that request more GPUs than the namespace's per-job limit.
+      Prevents individual jobs from consuming a disproportionate share of
+      the team's GPU allocation.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: check-gpu-count
+      match:
+        any:
+          - resources:
+              kinds:
+                - Job
+              namespaceSelector:
+                matchLabels:
+                  gpuaas.redhat.com/managed: "true"
+      preconditions:
+        all:
+          # Only validate if the job requests GPUs
+          - key: "{{ request.object.spec.template.spec.containers[0].resources.requests.\"nvidia.com/gpu\" || '' }}"
+            operator: NotEquals
+            value: ""
+      context:
+        - name: maxGpusPerJob
+          apiCall:
+            urlPath: "/api/v1/namespaces/{{request.namespace}}"
+            jmesPath: "metadata.labels.\"gpuaas.redhat.com/max-gpus-per-job\""
+      validate:
+        message: >-
+          Job requests {{ request.object.spec.template.spec.containers[0].resources.requests."nvidia.com/gpu" }}
+          GPUs, exceeding the maximum of {{ maxGpusPerJob }} GPUs per job
+          for namespace "{{ request.namespace }}".
+          Split your workload into smaller jobs or contact your team admin
+          to request a higher per-job GPU limit.
+        deny:
+          conditions:
+            all:
+              - key: "{{ request.object.spec.template.spec.containers[0].resources.requests.\"nvidia.com/gpu\" }}"
+                operator: GreaterThan
+                value: "{{ maxGpusPerJob }}"

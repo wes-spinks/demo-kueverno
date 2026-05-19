@@ -1,0 +1,65 @@
+---
+# Minimal Kueue resources for validating Kyverno policies.
+#
+# Prerequisites:
+#   - Kueue operator installed (OpenShift: via OperatorHub)
+#   - At least 1 GPU node (tested with 2x T4, works with any count)
+#
+# This creates:
+#   - 1 ResourceFlavor targeting Tesla T4 GPUs
+#   - 3 WorkloadPriorityClasses (P1=1000, P2=500, P3=100)
+#   - 1 ClusterQueue with 2 GPU nominal quota
+#
+# Usage:
+#   kubectl apply -f kueue-resources/kueue-setup.yaml
+
+# --- ResourceFlavor ---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: t4-gpu
+spec:
+  nodeLabels:
+    nvidia.com/gpu.product: "Tesla-T4"
+---
+# --- WorkloadPriorityClasses ---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: WorkloadPriorityClass
+metadata:
+  name: demo-p1
+value: 1000
+description: "High priority — owner namespaces"
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: WorkloadPriorityClass
+metadata:
+  name: demo-p2
+value: 500
+description: "Medium priority — default for borrower namespaces"
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: WorkloadPriorityClass
+metadata:
+  name: demo-p3
+value: 100
+description: "Low priority — opportunistic workloads"
+---
+# --- ClusterQueue ---
+# Minimal queue with 2 T4 GPUs. Adjust nominalQuota to match your cluster.
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: demo-cq
+spec:
+  namespaceSelector: {}
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: Any
+  resourceGroups:
+    - coveredResources:
+        - nvidia.com/gpu
+      flavors:
+        - name: t4-gpu
+          resources:
+            - name: nvidia.com/gpu
+              nominalQuota: "2"
