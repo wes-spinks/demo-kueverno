@@ -1,35 +1,46 @@
 ---
-# GPUaaS Policy: Mutate Default Priority
+# GPUaaS Policy: Mutate Priority
 #
-# Closes the core ownership gap — automatically injects namespace-level
-# priority onto jobs that don't specify one. This ensures that all jobs
-# in a borrower namespace default to the correct (lower) priority without
-# relying on users to set it manually.
+# Enforces namespace-level priority policy at admission time:
+#
+#   1. If the user omits priority → inject the namespace default
+#   2. If the user sets a priority within the allowed ceiling → keep it
+#   3. If the user sets a priority that EXCEEDS the ceiling → overwrite
+#      to the namespace default and annotate the original value for audit
+#
+# This implements R1.1 from expected-kueue-behavior-prd.md:
+#   "priority policy is a property of the namespace, not the workload"
+#
+# Users MAY voluntarily downgrade (e.g., submit at P3 to preserve P1 quota
+# for critical work). They may NOT escalate above the namespace ceiling.
 #
 # Trigger: Job created in namespace with label gpuaas.redhat.com/managed=true
-# Condition: Job does NOT already have kueue.x-k8s.io/priority-class label
-# Action: Set kueue.x-k8s.io/priority-class to the namespace's default-priority
+# Action:  Set kueue.x-k8s.io/priority-class based on namespace policy
 #
 # Requires namespace label:
-#   gpuaas.redhat.com/default-priority: "demo-p2"  (or any WorkloadPriorityClass name)
+#   gpuaas.redhat.com/default-priority: "demo-p2"
+# Requires namespace annotation:
+#   gpuaas.redhat.com/allowed-priorities: "demo-p2,demo-p3"
 
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
   name: gpuaas-mutate-default-priority
   annotations:
-    policies.kyverno.io/title: GPUaaS - Inject Default Priority
+    policies.kyverno.io/title: GPUaaS - Enforce Priority Policy
     policies.kyverno.io/category: GPUaaS Scheduling
-    policies.kyverno.io/severity: medium
+    policies.kyverno.io/severity: high
     policies.kyverno.io/subject: Job
     policies.kyverno.io/description: >-
-      Automatically sets the Kueue WorkloadPriorityClass on Jobs that don't
-      specify one, using the namespace's default priority label. This enforces
-      namespace-level priority without requiring users to set it on every job.
+      Enforces namespace-level priority policy on Jobs. Injects the namespace
+      default priority when omitted, and overwrites priority that exceeds the
+      namespace ceiling (logging the original value for audit). Users may
+      voluntarily set a lower priority than the default.
 spec:
   background: false
   rules:
-    - name: inject-default-priority
+    # Rule 1: Inject default priority when the user omits it entirely
+    - name: inject-default-when-missing
       match:
         any:
           - resources:
@@ -40,7 +51,6 @@ spec:
                   gpuaas.redhat.com/managed: "true"
       preconditions:
         all:
-          # Only mutate if the job does NOT already have a priority-class label
           - key: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" || '' }}"
             operator: Equals
             value: ""
@@ -54,3 +64,42 @@ spec:
           metadata:
             labels:
               kueue.x-k8s.io/priority-class: "{{ defaultPriority }}"
+
+    # Rule 2: Overwrite priority that exceeds the namespace ceiling
+    # Annotates the original value for audit traceability (R6.1)
+    - name: cap-priority-to-ceiling
+      match:
+        any:
+          - resources:
+              kinds:
+                - Job
+              namespaceSelector:
+                matchLabels:
+                  gpuaas.redhat.com/managed: "true"
+      preconditions:
+        all:
+          # Only fire if the job HAS a priority-class label
+          - key: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" || '' }}"
+            operator: NotEquals
+            value: ""
+      context:
+        - name: nsData
+          apiCall:
+            urlPath: "/api/v1/namespaces/{{request.namespace}}"
+            jmesPath: "{allowed: metadata.annotations.\"gpuaas.redhat.com/allowed-priorities\", defaultPriority: metadata.labels.\"gpuaas.redhat.com/default-priority\"}"
+      preconditions:
+        all:
+          - key: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" || '' }}"
+            operator: NotEquals
+            value: ""
+          - key: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" }}"
+            operator: AnyNotIn
+            value: "{{ nsData.allowed | split(@, ',') }}"
+      mutate:
+        patchStrategicMerge:
+          metadata:
+            labels:
+              kueue.x-k8s.io/priority-class: "{{ nsData.defaultPriority }}"
+            annotations:
+              gpuaas.redhat.com/original-priority: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" }}"
+              gpuaas.redhat.com/priority-mutated: "true"

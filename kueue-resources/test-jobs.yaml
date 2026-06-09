@@ -3,23 +3,26 @@
 #
 # Apply one at a time to verify policy behavior. Expected results:
 #
-#   test-01-mutation:     ALLOWED  (priority auto-injected as demo-p3)
-#   test-02-escalation:   DENIED   (demo-p1 not in allowed-priorities)
-#   test-03-allowed:      ALLOWED  (demo-p2 is in allowed-priorities)
-#   test-04-wrong-gpu:    DENIED   (H100 not in allowed-gpu-types)
-#   test-05-too-many:     DENIED   (2 GPUs exceeds max-gpus-per-job of 1)
-#   test-06-no-queue:     DENIED   (missing kueue.x-k8s.io/queue-name label)
+#   test-01-default:      ADMITTED  (no priority set → demo-p3 injected)
+#   test-02-mutate-down:  ADMITTED  (demo-p1 exceeds ceiling → mutated to demo-p3, audit annotations added)
+#   test-03-allowed:      ADMITTED  (demo-p2 is within ceiling → kept as-is)
+#   test-04-downgrade:    ADMITTED  (demo-p3 is voluntary downgrade → kept as-is)
+#   test-05-wrong-gpu:    DENIED    (H100 not in allowed-gpu-types)
+#   test-06-too-many:     DENIED    (2 GPUs exceeds max-gpus-per-job of 1)
+#   test-07-no-queue:     DENIED    (missing kueue.x-k8s.io/queue-name label)
+#   test-08-deployment:   DENIED    (GPU Deployment bypasses Kueue)
 #
 # Usage:
-#   kubectl apply -f kueue-resources/test-jobs.yaml          # runs all (3 denied, 2 created)
-#   kubectl apply -f - <<< '...'                             # apply one at a time (see below)
-#   kubectl delete jobs --all -n kyverno-test                # cleanup
+#   kubectl apply -f kueue-resources/test-jobs.yaml   # apply all at once
+#   kubectl get jobs -n kyverno-test                   # check admitted jobs
+#   kubectl delete jobs --all -n kyverno-test          # cleanup
 
-# --- Test 01: Priority mutation (should SUCCEED, demo-p3 injected) ---
+# --- Test 01: No priority set → default injected ---
+# Expected: ADMITTED with kueue.x-k8s.io/priority-class: demo-p3
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: test-01-mutation
+  name: test-01-default
   namespace: kyverno-test
   labels:
     kueue.x-k8s.io/queue-name: test-queue
@@ -37,11 +40,14 @@ spec:
             limits:
               nvidia.com/gpu: "1"
 ---
-# --- Test 02: Priority escalation (should be DENIED) ---
+# --- Test 02: Priority exceeds ceiling → mutated down ---
+# Expected: ADMITTED with priority mutated from demo-p1 to demo-p3
+#   AND annotation gpuaas.redhat.com/original-priority: "demo-p1"
+#   AND annotation gpuaas.redhat.com/priority-mutated: "true"
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: test-02-escalation
+  name: test-02-mutate-down
   namespace: kyverno-test
   labels:
     kueue.x-k8s.io/queue-name: test-queue
@@ -60,7 +66,8 @@ spec:
             limits:
               nvidia.com/gpu: "1"
 ---
-# --- Test 03: Allowed priority (should SUCCEED) ---
+# --- Test 03: Priority within ceiling → kept ---
+# Expected: ADMITTED with kueue.x-k8s.io/priority-class: demo-p2
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -83,11 +90,36 @@ spec:
             limits:
               nvidia.com/gpu: "1"
 ---
-# --- Test 04: Wrong GPU type (should be DENIED) ---
+# --- Test 04: Voluntary downgrade → kept ---
+# Expected: ADMITTED with kueue.x-k8s.io/priority-class: demo-p3
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: test-04-wrong-gpu
+  name: test-04-downgrade
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/queue-name: test-queue
+    kueue.x-k8s.io/priority-class: demo-p3
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: gpu
+          image: busybox
+          command: ["sleep", "30"]
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+---
+# --- Test 05: Wrong GPU type → DENIED ---
+# Expected: DENIED - H100 not in allowed-gpu-types annotation
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-05-wrong-gpu
   namespace: kyverno-test
   labels:
     kueue.x-k8s.io/queue-name: test-queue
@@ -108,11 +140,12 @@ spec:
             limits:
               nvidia.com/gpu: "1"
 ---
-# --- Test 05: Too many GPUs (should be DENIED) ---
+# --- Test 06: Too many GPUs → DENIED ---
+# Expected: DENIED - 2 GPUs exceeds max-gpus-per-job of 1
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: test-05-too-many
+  name: test-06-too-many
   namespace: kyverno-test
   labels:
     kueue.x-k8s.io/queue-name: test-queue
@@ -131,11 +164,12 @@ spec:
             limits:
               nvidia.com/gpu: "2"
 ---
-# --- Test 06: Missing queue label (should be DENIED) ---
+# --- Test 07: Missing queue label → DENIED ---
+# Expected: DENIED - no kueue.x-k8s.io/queue-name label
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: test-06-no-queue
+  name: test-07-no-queue
   namespace: kyverno-test
   labels:
     kueue.x-k8s.io/priority-class: demo-p3
@@ -147,6 +181,34 @@ spec:
         - name: gpu
           image: busybox
           command: ["sleep", "30"]
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+            limits:
+              nvidia.com/gpu: "1"
+---
+# --- Test 08: GPU Deployment → DENIED ---
+# Expected: DENIED - Deployments cannot request GPUs in managed namespaces
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-08-deployment
+  namespace: kyverno-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: test-gpu-deploy
+  template:
+    metadata:
+      labels:
+        app: test-gpu-deploy
+    spec:
+      restartPolicy: Always
+      containers:
+        - name: gpu
+          image: busybox
+          command: ["sleep", "3600"]
           resources:
             requests:
               nvidia.com/gpu: "1"

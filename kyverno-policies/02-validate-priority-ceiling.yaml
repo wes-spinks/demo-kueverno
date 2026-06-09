@@ -1,17 +1,21 @@
 ---
-# GPUaaS Policy: Validate Priority Ceiling
+# GPUaaS Policy: Validate Priority Ceiling (Safety Net)
 #
-# Prevents priority escalation by ensuring a job's WorkloadPriorityClass
-# is in the namespace's allowlist. Works with policy 01 — if policy 01
-# injected the default priority, this policy validates it (the default
-# should always be in the allowlist). If a user explicitly set a priority,
-# this policy checks that it's permitted.
+# Backstop validation for priority enforcement. Under normal operation,
+# policy 01 handles all priority mutation — injecting defaults and
+# overwriting escalation attempts. This policy catches edge cases where
+# mutation failed or was bypassed.
+#
+# In practice this should rarely fire. If it does, it indicates either:
+#   - A Kyverno mutation ordering issue
+#   - A policy 01 misconfiguration
+#   - A direct API bypass of the mutation webhook
 #
 # Trigger: Job created in namespace with label gpuaas.redhat.com/managed=true
-# Condition: Job has kueue.x-k8s.io/priority-class label (set by user or policy 01)
-# Action: Deny if priority class is not in namespace's allowed-priorities list
+# Condition: Job has kueue.x-k8s.io/priority-class label not in allowed list
+# Action: Deny (fail-safe — this should have been caught by mutation)
 #
-# Requires namespace annotation (not label — labels can't contain commas):
+# Requires namespace annotation:
 #   gpuaas.redhat.com/allowed-priorities: "demo-p2,demo-p3"
 
 apiVersion: kyverno.io/v1
@@ -19,14 +23,14 @@ kind: ClusterPolicy
 metadata:
   name: gpuaas-validate-priority-ceiling
   annotations:
-    policies.kyverno.io/title: GPUaaS - Enforce Priority Ceiling
+    policies.kyverno.io/title: GPUaaS - Priority Ceiling Safety Net
     policies.kyverno.io/category: GPUaaS Scheduling
     policies.kyverno.io/severity: high
     policies.kyverno.io/subject: Job
     policies.kyverno.io/description: >-
-      Denies Jobs whose Kueue WorkloadPriorityClass is not in the namespace's
-      allowed priorities list. Prevents users from escalating priority beyond
-      what their namespace permits.
+      Safety net that denies Jobs with disallowed priority classes. Normally
+      policy 01 mutates escalation attempts to the namespace default. This
+      policy catches cases where mutation was bypassed or failed.
 spec:
   validationFailureAction: Enforce
   background: false
@@ -42,7 +46,6 @@ spec:
                   gpuaas.redhat.com/managed: "true"
       preconditions:
         all:
-          # Only validate if the job HAS a priority-class label
           - key: "{{ request.object.metadata.labels.\"kueue.x-k8s.io/priority-class\" || '' }}"
             operator: NotEquals
             value: ""
@@ -56,7 +59,8 @@ spec:
           Priority class "{{ request.object.metadata.labels."kueue.x-k8s.io/priority-class" }}"
           is not allowed in namespace "{{ request.namespace }}".
           Allowed priorities: {{ allowedPriorities }}.
-          Contact your team admin to request a priority tier change.
+          This usually means the priority mutation policy did not fire.
+          Contact the platform admin.
         deny:
           conditions:
             all:

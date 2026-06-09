@@ -1,0 +1,68 @@
+---
+# GPUaaS Policy: Deny GPU Deployments
+#
+# Prevents Deployments from requesting GPU resources in managed namespaces.
+# Kueue does not manage Deployments — a Deployment requesting nvidia.com/gpu
+# would bypass all quota, priority, and preemption controls entirely.
+#
+# This closes a backdoor identified during requirements review: users could
+# (accidentally or deliberately) submit GPU workloads as Deployments to
+# avoid Kueue admission control.
+#
+# Users needing long-running GPU workloads should use Jobs (managed by Kueue)
+# or, for inference serving, AppWrapper/LeaderWorkerSet (future support).
+#
+# Trigger: Deployment created in namespace with label gpuaas.redhat.com/managed=true
+# Condition: Any container in the Deployment requests nvidia.com/gpu
+# Action: Deny with message directing user to submit a Job instead
+#
+# No namespace annotation required — applies to all managed namespaces.
+#
+# Reference: expected-kueue-behavior-prd.md, open question 7 (scondon)
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: gpuaas-deny-gpu-deployments
+  annotations:
+    policies.kyverno.io/title: GPUaaS - Deny GPU Deployments
+    policies.kyverno.io/category: GPUaaS Scheduling
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/subject: Deployment
+    policies.kyverno.io/description: >-
+      Denies Deployments that request GPU resources in managed namespaces.
+      Deployments bypass Kueue admission control entirely. GPU workloads
+      must be submitted as Jobs to be managed by Kueue.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    - name: deny-gpu-deployment
+      match:
+        any:
+          - resources:
+              kinds:
+                - Deployment
+              namespaceSelector:
+                matchLabels:
+                  gpuaas.redhat.com/managed: "true"
+      preconditions:
+        any:
+          - key: "{{ request.object.spec.template.spec.containers[0].resources.requests.\"nvidia.com/gpu\" || '' }}"
+            operator: NotEquals
+            value: ""
+          - key: "{{ request.object.spec.template.spec.containers[0].resources.limits.\"nvidia.com/gpu\" || '' }}"
+            operator: NotEquals
+            value: ""
+      validate:
+        message: >-
+          Deployments cannot request GPU resources in managed namespaces.
+          Deployments bypass Kueue quota and priority enforcement.
+          Submit your GPU workload as a Job instead:
+            apiVersion: batch/v1
+            kind: Job
+            metadata:
+              labels:
+                kueue.x-k8s.io/queue-name: "<your-queue>"
+          Contact your team admin if you need help converting your workload.
+        deny: {}
