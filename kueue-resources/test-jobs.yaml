@@ -11,6 +11,7 @@
 #   test-06-too-many:     DENIED    (2 GPUs exceeds max-gpus-per-job of 1)
 #   test-07-no-queue:     DENIED    (missing kueue.x-k8s.io/queue-name label)
 #   test-08-deployment:   DENIED    (GPU Deployment bypasses Kueue)
+#   test-09-appwrapper:   ADMITTED  (GPU Deployment wrapped in AppWrapper → Kueue manages it)
 #
 # Usage:
 #   kubectl apply -f kueue-resources/test-jobs.yaml   # apply all at once
@@ -214,3 +215,45 @@ spec:
               nvidia.com/gpu: "1"
             limits:
               nvidia.com/gpu: "1"
+---
+# --- Test 09: GPU Deployment wrapped in AppWrapper → ADMITTED ---
+# Expected: ADMITTED - AppWrapper enables Kueue to manage the Deployment
+#   AND the AppWrapper gets a Kueue Workload created for it
+apiVersion: workload.codeflare.dev/v1beta2
+kind: AppWrapper
+metadata:
+  name: test-09-appwrapper
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/queue-name: test-queue
+spec:
+  components:
+    - podSets:
+        - path: template.spec.template
+          replicas: 1
+      template:
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: test-09-gpu-deploy
+          labels:
+            app: test-gpu-appwrapper
+        spec:
+          replicas: 1
+          selector:
+            matchLabels:
+              app: test-gpu-appwrapper
+          template:
+            metadata:
+              labels:
+                app: test-gpu-appwrapper
+            spec:
+              containers:
+                - name: gpu
+                  image: busybox
+                  command: ["sleep", "30"]
+                  resources:
+                    requests:
+                      nvidia.com/gpu: "1"
+                    limits:
+                      nvidia.com/gpu: "1"

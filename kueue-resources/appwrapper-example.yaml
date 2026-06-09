@@ -1,0 +1,66 @@
+---
+# AppWrapper example: GPU Deployment managed by Kueue
+#
+# Bare Deployments requesting GPUs are denied in managed namespaces
+# (policy 06) because Kueue cannot manage them. AppWrapper solves this
+# by wrapping the Deployment so Kueue treats it as a single workload unit.
+#
+# How it works:
+#   1. Kueue sees the AppWrapper and checks quota before admitting it
+#   2. Once admitted, the AppWrapper controller creates the inner Deployment
+#   3. If preempted, the AppWrapper controller tears down the Deployment
+#   4. Priority, quota, and borrowing rules all apply normally
+#
+# To convert an existing Deployment:
+#   1. Wrap your Deployment spec inside spec.components[].template
+#   2. Add podSets with the path and replica count
+#   3. Add the kueue.x-k8s.io/queue-name label to the AppWrapper metadata
+#   4. Optionally add kueue.x-k8s.io/priority-class (or let policy 01 inject it)
+#
+# Usage:
+#   kubectl apply -f kueue-resources/appwrapper-example.yaml
+
+apiVersion: workload.codeflare.dev/v1beta2
+kind: AppWrapper
+metadata:
+  name: gpu-inference-app
+  namespace: kyverno-test
+  labels:
+    kueue.x-k8s.io/queue-name: test-queue
+    # Priority is optional — policy 01 injects the namespace default (demo-p3)
+    # if omitted. Set explicitly to use a different allowed priority:
+    # kueue.x-k8s.io/priority-class: demo-p2
+spec:
+  components:
+    - podSets:
+        # Tell Kueue where the pod template is and how many replicas
+        - path: template.spec.template
+          replicas: 1
+      template:
+        # --- Your existing Deployment spec goes below this line ---
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: gpu-inference
+          labels:
+            app: gpu-inference
+        spec:
+          replicas: 1
+          selector:
+            matchLabels:
+              app: gpu-inference
+          template:
+            metadata:
+              labels:
+                app: gpu-inference
+            spec:
+              containers:
+                - name: inference
+                  image: busybox
+                  command: ["sleep", "3600"]
+                  resources:
+                    requests:
+                      nvidia.com/gpu: "1"
+                    limits:
+                      nvidia.com/gpu: "1"
+        # --- Your existing Deployment spec ends above this line ---

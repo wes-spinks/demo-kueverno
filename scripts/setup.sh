@@ -1,11 +1,19 @@
 #!/bin/bash
-# Deploy Kyverno + GPUaaS policies + minimal Kueue resources for testing.
+# Deploy the full GPUaaS Kyverno demo stack.
+#
+# Idempotent — safe to re-run. Each step checks current state before acting.
+#
+# Installs/configures:
+#   1. Kyverno (admission controller)
+#   2. AppWrapper controller (Deployment-under-Kueue support)
+#   3. Kueue integrations (adds AppWrapper framework)
+#   4. Kueue resources (ResourceFlavor, PriorityClasses, ClusterQueue)
+#   5. Kyverno policies (6 ClusterPolicies)
+#   6. Test namespace with GPUaaS labels
 #
 # Prerequisites:
-#   - oc/kubectl authenticated to an OpenShift cluster
-#   - Kueue operator installed (via OperatorHub)
-#   - Helm 3 installed
-#   - At least 1 GPU node (any type — T4 tested)
+#   - oc/kubectl authenticated to an OpenShift cluster with Kueue operator
+#   - Helm 3
 #
 # Usage:
 #   ./scripts/setup.sh
@@ -17,84 +25,135 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 echo "=== GPUaaS Kyverno Demo Setup ==="
 echo ""
 
-# Check prerequisites
+# --- Preflight checks ---
 if ! kubectl get nodes &>/dev/null; then
-    echo "Error: Not connected to a Kubernetes cluster."
+    echo "ERROR: Not connected to a Kubernetes cluster."
     echo "Run: oc login --token=... --server=..."
     exit 1
 fi
 
 if ! helm version --short &>/dev/null; then
-    echo "Error: Helm not found. Install Helm 3 first."
+    echo "ERROR: Helm not found. Install Helm 3."
     exit 1
 fi
 
-# Step 1: Install Kyverno
-echo "--- Step 1: Installing Kyverno ---"
-if kubectl get namespace kyverno &>/dev/null; then
-    echo "  Kyverno namespace exists. Checking pods..."
-    if kubectl get pods -n kyverno -l app.kubernetes.io/component=admission-controller --no-headers 2>/dev/null | grep -q Running; then
-        echo "  Kyverno is already running. Skipping install."
+# Verify Kueue operator is installed
+if ! kubectl get crd kueues.kueue.openshift.io &>/dev/null; then
+    echo "ERROR: Red Hat Build of Kueue operator not found."
+    echo "Install it via OperatorHub first."
+    exit 1
+fi
+
+echo "Cluster: $(kubectl cluster-info 2>&1 | head -1)"
+echo ""
+
+# --- Step 1: Kyverno ---
+echo "--- Step 1: Kyverno ---"
+if kubectl get pods -n kyverno -l app.kubernetes.io/component=admission-controller --no-headers 2>/dev/null | grep -q Running; then
+    echo "  Already running. Skipping."
+else
+    echo "  Installing Kyverno v1.18.0..."
+    helm repo add kyverno https://kyverno.github.io/kyverno/ 2>/dev/null || true
+    helm repo update kyverno >/dev/null 2>&1
+
+    if helm status kyverno -n kyverno &>/dev/null; then
+        echo "  Helm release exists but pods unhealthy. Upgrading..."
+        helm upgrade kyverno kyverno/kyverno -n kyverno \
+            -f "$REPO_DIR/kyverno-policies/openshift-values.yaml" \
+            --wait --timeout 5m
     else
-        echo "  Kyverno namespace exists but pods not healthy. Reinstalling..."
-        helm uninstall kyverno -n kyverno --no-hooks 2>/dev/null || true
+        # Clean up any leftover namespace from a failed install
         kubectl delete namespace kyverno --wait=false 2>/dev/null || true
-        sleep 5
-        helm repo add kyverno https://kyverno.github.io/kyverno/ 2>/dev/null || true
-        helm repo update
+        sleep 3
         helm install kyverno kyverno/kyverno -n kyverno --create-namespace \
             -f "$REPO_DIR/kyverno-policies/openshift-values.yaml" \
             --wait --timeout 5m
     fi
-else
-    helm repo add kyverno https://kyverno.github.io/kyverno/ 2>/dev/null || true
-    helm repo update
-    helm install kyverno kyverno/kyverno -n kyverno --create-namespace \
-        -f "$REPO_DIR/kyverno-policies/openshift-values.yaml" \
-        --wait --timeout 5m
+    echo "  Installed."
 fi
 echo ""
 
-# Step 2: Apply Kueue resources
-echo "--- Step 2: Applying Kueue resources ---"
-kubectl apply -f "$REPO_DIR/kueue-resources/kueue-setup.yaml"
+# --- Step 2: AppWrapper controller ---
+echo "--- Step 2: AppWrapper controller ---"
+if kubectl get crd appwrappers.workload.codeflare.dev &>/dev/null; then
+    echo "  CRD already exists. Checking controller..."
+    if kubectl get pods -n appwrapper-system --no-headers 2>/dev/null | grep -q Running; then
+        echo "  Controller running. Skipping."
+    else
+        echo "  CRD exists but controller not running. Re-applying..."
+        kubectl apply --server-side -f https://github.com/project-codeflare/appwrapper/releases/download/v1.2.1/install.yaml
+        kubectl rollout status deployment/appwrapper-controller-manager -n appwrapper-system --timeout=120s
+        echo "  Controller started."
+    fi
+else
+    echo "  Installing AppWrapper v1.2.1..."
+    kubectl apply --server-side -f https://github.com/project-codeflare/appwrapper/releases/download/v1.2.1/install.yaml
+    kubectl rollout status deployment/appwrapper-controller-manager -n appwrapper-system --timeout=120s
+    echo "  Installed."
+fi
 echo ""
 
-# Step 3: Apply Kyverno policies
-echo "--- Step 3: Applying Kyverno policies ---"
-kubectl apply -f "$REPO_DIR/kyverno-policies/01-mutate-default-priority.yaml"
-kubectl apply -f "$REPO_DIR/kyverno-policies/02-validate-priority-ceiling.yaml"
-kubectl apply -f "$REPO_DIR/kyverno-policies/03-validate-gpu-type.yaml"
-kubectl apply -f "$REPO_DIR/kyverno-policies/04-validate-gpu-count.yaml"
-kubectl apply -f "$REPO_DIR/kyverno-policies/05-require-queue-label.yaml"
+# --- Step 3: Kueue integrations ---
+echo "--- Step 3: Kueue integrations ---"
+CURRENT_FRAMEWORKS=$(kubectl get kueue cluster -o jsonpath='{.spec.config.integrations.frameworks[*]}' 2>/dev/null || echo "")
+if echo "$CURRENT_FRAMEWORKS" | grep -q "AppWrapper"; then
+    echo "  AppWrapper already in Kueue integrations. Skipping."
+else
+    echo "  Adding AppWrapper to Kueue integrations..."
+    kubectl patch kueue cluster --type=merge \
+        -p '{"spec":{"config":{"integrations":{"frameworks":["BatchJob","AppWrapper"]}}}}' 2>&1
+    echo "  Waiting for Kueue controller to reconcile..."
+    sleep 15
+    # Verify
+    if kubectl get configmap kueue-manager-config -n openshift-kueue-operator \
+        -o jsonpath='{.data.controller_manager_config\.yaml}' 2>/dev/null | grep -q "appwrapper"; then
+        echo "  Kueue integrations updated."
+    else
+        echo "  WARNING: Kueue configmap may not have reconciled yet. Check manually."
+    fi
+fi
 echo ""
 
-# Step 4: Create test namespace
-echo "--- Step 4: Creating test namespace ---"
-kubectl apply -f "$REPO_DIR/kueue-resources/test-namespace.yaml"
+# --- Step 4: Kueue resources ---
+echo "--- Step 4: Kueue resources ---"
+kubectl apply -f "$REPO_DIR/kueue-resources/kueue-setup.yaml" 2>&1 | sed 's/^/  /'
 echo ""
 
-# Verify
+# --- Step 5: Kyverno policies ---
+echo "--- Step 5: Kyverno policies ---"
+for policy in "$REPO_DIR"/kyverno-policies/0*.yaml; do
+    kubectl apply -f "$policy" 2>&1 | sed 's/^/  /'
+done
+echo ""
+
+# --- Step 6: Test namespace ---
+echo "--- Step 6: Test namespace ---"
+kubectl apply -f "$REPO_DIR/kueue-resources/test-namespace.yaml" 2>&1 | sed 's/^/  /'
+echo ""
+
+# --- Verification ---
 echo "=== Verification ==="
 echo ""
-echo "Kyverno pods:"
-kubectl get pods -n kyverno --no-headers
+echo "Kyverno:"
+kubectl get pods -n kyverno --no-headers 2>&1 | sed 's/^/  /'
+echo ""
+echo "AppWrapper:"
+kubectl get pods -n appwrapper-system --no-headers 2>&1 | sed 's/^/  /'
+echo ""
+echo "Kueue integrations:"
+kubectl get kueue cluster -o jsonpath='  {.spec.config.integrations.frameworks[*]}' 2>&1
+echo ""
 echo ""
 echo "Cluster policies:"
-kubectl get clusterpolicies --no-headers
+kubectl get clusterpolicies --no-headers 2>&1 | sed 's/^/  /'
 echo ""
 echo "Kueue resources:"
-kubectl get resourceflavors,workloadpriorityclasses,clusterqueues --no-headers 2>/dev/null
+kubectl get resourceflavors,workloadpriorityclasses,clusterqueues --no-headers 2>&1 | sed 's/^/  /'
 echo ""
 echo "Test namespace:"
-kubectl get namespace kyverno-test --show-labels --no-headers
+kubectl get namespace kyverno-test --no-headers 2>&1 | sed 's/^/  /'
 echo ""
 echo "=== Setup complete ==="
 echo ""
-echo "Run the test jobs:"
-echo "  kubectl apply -f kueue-resources/test-jobs.yaml"
-echo ""
-echo "Or test individually — see README.md for examples."
-echo ""
-echo "Teardown when done:"
-echo "  ./scripts/teardown.sh"
+echo "Run tests:     kubectl apply -f kueue-resources/test-jobs.yaml"
+echo "Teardown:      ./scripts/teardown.sh"
