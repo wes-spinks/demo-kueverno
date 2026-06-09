@@ -9,8 +9,9 @@
 # (accidentally or deliberately) submit GPU workloads as Deployments to
 # avoid Kueue admission control.
 #
-# Users needing long-running GPU workloads should use Jobs (managed by Kueue)
-# or, for inference serving, AppWrapper/LeaderWorkerSet (future support).
+# Users needing long-running GPU workloads should wrap their Deployment
+# in an AppWrapper, which enables Kueue to manage it as a single unit.
+# See kueue-resources/appwrapper-example.yaml for the pattern.
 #
 # Trigger: Deployment created in namespace with label gpuaas.redhat.com/managed=true
 # Condition: Any container in the Deployment requests nvidia.com/gpu
@@ -58,11 +59,22 @@ spec:
         message: >-
           Deployments cannot request GPU resources in managed namespaces.
           Deployments bypass Kueue quota and priority enforcement.
-          Submit your GPU workload as a Job instead:
-            apiVersion: batch/v1
-            kind: Job
+
+          Wrap your Deployment in an AppWrapper to enable Kueue management:
+
+            apiVersion: workload.codeflare.dev/v1beta2
+            kind: AppWrapper
             metadata:
+              name: my-gpu-app
               labels:
                 kueue.x-k8s.io/queue-name: "<your-queue>"
-          Contact your team admin if you need help converting your workload.
+            spec:
+              components:
+              - podSets:
+                - path: template.spec.template
+                  replicas: <your-replica-count>
+                template:
+                  <your existing Deployment spec goes here>
+
+          See kueue-resources/appwrapper-example.yaml for a complete example.
         deny: {}
